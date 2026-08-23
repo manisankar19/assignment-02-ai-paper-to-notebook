@@ -7,17 +7,9 @@ from pypdf.errors import PdfReadError
 from openai import AsyncOpenAI
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse
-from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="AI Paper to Notebook")
 # Vercel needs "app" available at the top level for WSGI/ASGI apps.
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-STATIC_DIR = os.path.join(BASE_DIR, "static")
-
-# Mount static directory
-if os.path.exists(STATIC_DIR):
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 def cleanup_files(*filepaths):
     """Utility to safely delete temporary files after request completion."""
@@ -28,10 +20,201 @@ def cleanup_files(*filepaths):
             except Exception:
                 pass
 
+INDEX_HTML_CONTENT = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Paper to Notebook Converter</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #f4f7f6;
+            color: #333;
+            max-width: 600px;
+            margin: 40px auto;
+            padding: 20px;
+        }
+        .container {
+            background-color: #fff;
+            padding: 30px;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+        h1 {
+            font-size: 24px;
+            margin-bottom: 20px;
+            text-align: center;
+        }
+        label {
+            display: block;
+            margin-bottom: 8px;
+            font-weight: bold;
+        }
+        input[type="file"], input[type="password"] {
+            width: 100%;
+            padding: 10px;
+            margin-bottom: 20px;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            box-sizing: border-box;
+        }
+        button {
+            width: 100%;
+            padding: 12px;
+            background-color: #0066cc;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+        button:hover {
+            background-color: #005bb5;
+        }
+        button:disabled {
+            background-color: #999;
+            cursor: not-allowed;
+        }
+        #status {
+            margin-top: 20px;
+            padding: 10px;
+            border-radius: 4px;
+            display: none;
+        }
+        .error {
+            background-color: #fee;
+            color: #c00;
+            border: 1px solid #fcc;
+        }
+        .success {
+            background-color: #efe;
+            color: #0c0;
+            border: 1px solid #cfc;
+        }
+        .info {
+            background-color: #eef;
+            color: #00c;
+            border: 1px solid #ccf;
+        }
+        .spinner {
+            display: inline-block;
+            width: 16px;
+            height: 16px;
+            border: 2px solid rgba(255,255,255,0.3);
+            border-radius: 50%;
+            border-top-color: #fff;
+            animation: spin 1s ease-in-out infinite;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Paper to Notebook</h1>
+        <form id="convertForm">
+            <label for="pdfFile">Research Paper (PDF):</label>
+            <input type="file" id="pdfFile" name="file" accept="application/pdf" required>
+
+            <label for="apiKey">OpenAI API Key:</label>
+            <input type="password" id="apiKey" name="api_key" placeholder="sk-..." required>
+
+            <button type="submit" id="submitBtn">Convert</button>
+        </form>
+        <div id="status"></div>
+    </div>
+
+    <script>
+        document.getElementById('convertForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const form = e.target;
+            const btn = document.getElementById('submitBtn');
+            const status = document.getElementById('status');
+            
+            const fileInput = document.getElementById('pdfFile');
+            
+            if (fileInput.files.length === 0) {
+                showStatus('Please select a PDF file.', 'error');
+                return;
+            }
+            
+            const file = fileInput.files[0];
+            if (file.size > 10 * 1024 * 1024) {
+                showStatus('File is too large. Max size is 10MB.', 'error');
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('file', file);
+            formData.append('api_key', document.getElementById('apiKey').value);
+
+            btn.disabled = true;
+            btn.innerHTML = '<div class="spinner"></div> Processing...';
+            showStatus('Extracting text and generating tutorial. This may take a minute...', 'info');
+
+            try {
+                const response = await fetch('/convert', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    let errorMessage = 'Conversion failed.';
+                    try {
+                        const errorData = await response.json();
+                        errorMessage = errorData.detail || errorMessage;
+                    } catch (e) {
+                        errorMessage = response.statusText;
+                    }
+                    throw new Error(errorMessage);
+                }
+
+                const blob = await response.blob();
+                const url = window.URL.createObjectURL(blob);
+                
+                // Get filename from header if available
+                let filename = file.name.replace('.pdf', '_tutorial.ipynb');
+                const disposition = response.headers.get('content-disposition');
+                if (disposition && disposition.includes('filename=')) {
+                    filename = disposition.split('filename=')[1].replace(/"/g, '');
+                }
+
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                window.URL.revokeObjectURL(url);
+
+                showStatus('Notebook generated and downloaded successfully!', 'success');
+            } catch (error) {
+                showStatus(error.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Convert';
+            }
+        });
+
+        function showStatus(message, type) {
+            const status = document.getElementById('status');
+            status.textContent = message;
+            status.className = type;
+            status.style.display = 'block';
+        }
+    </script>
+</body>
+</html>"""
+
 @app.get("/", response_class=HTMLResponse)
 async def read_index():
-    with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
-        return f.read()
+    return HTMLResponse(content=INDEX_HTML_CONTENT)
 
 @app.post("/convert")
 async def convert_paper(
